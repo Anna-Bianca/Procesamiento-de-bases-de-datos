@@ -14,6 +14,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import threading
@@ -53,6 +54,11 @@ ACTION_COLUMNS = [
 
 
 CheckpointCallback = Callable[[sqlite3.Connection], None]
+SnapshotPublisher = Callable[[Path, dict], None]
+
+
+class CheckpointPublicationError(RuntimeError):
+    """El snapshot local existe, pero no se pudo confirmar en el bucket."""
 
 
 class CheckpointConnection(sqlite3.Connection):
@@ -69,10 +75,16 @@ class CheckpointConnection(sqlite3.Connection):
 class CheckpointMirror:
     """Crea copias SQLite consistentes para reanudar fuera del disco local."""
 
-    def __init__(self, directory: Path, minimum_seconds: float = 300.0):
+    def __init__(self, directory: Path, minimum_seconds: float = 300.0,
+                 publisher: SnapshotPublisher | None = None,
+                 remote_confirmed_count: int = 0, *, discard_published_copy: bool = False):
         self.directory = directory
         self.minimum_seconds = minimum_seconds
-        self.last_snapshot = 0.0
+        self.publisher = publisher
+        self.discard_published_copy = discard_published_copy and publisher is not None
+        self.last_snapshot = time.monotonic() if publisher is not None and remote_confirmed_count else 0.0
+        self.remote_confirmed_count = remote_confirmed_count
+        self.stage = "inactivo"
         self.directory.mkdir(parents=True, exist_ok=True)
 
     def __call__(self, db: sqlite3.Connection) -> None:
@@ -87,12 +99,19 @@ class CheckpointMirror:
         now = time.monotonic()
         if not force and self.last_snapshot and now - self.last_snapshot < self.minimum_seconds:
             return False
+        if self.discard_published_copy:
+            pages = db.execute("PRAGMA page_count").fetchone()[0]
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
+            if shutil.disk_usage(self.directory).free < pages * page_size:
+                raise CheckpointPublicationError("No queda espacio para crear otro checkpoint SQLite")
         suffix = f"{os.getpid()}-{threading.get_ident()}"
         temp_db = self.directory / f".latest.sqlite3.tmp-{suffix}"
         latest_db = self.directory / "latest.sqlite3"
         temp_json = self.directory / f".latest.json.tmp-{suffix}"
         latest_json = self.directory / "latest.json"
         try:
+            self.stage = "creando snapshot local"
+            print("[CHECKPOINT] Creando copia SQLite local", file=sys.stderr, flush=True)
             target = sqlite3.connect(temp_db)
             try:
                 db.backup(target)
@@ -103,13 +122,15 @@ class CheckpointMirror:
                 target.close()
             os.replace(temp_db, latest_db)
             metadata = {
-                "snapshot_version": 1,
+                "snapshot_version": 2,
                 "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "database": latest_db.name,
                 "bytes": latest_db.stat().st_size,
+                "sha256": sha256_file(latest_db),
                 "phase": self._meta(db, "phase"),
                 "indexed_count": self._meta(db, "indexed_count", 0),
                 "verified_checked": self._meta(db, "verified_checked", 0),
+                "verified_last": self._meta(db, "verified_last", [0, 0]),
                 "apply_count": self._meta(db, "apply_count", 0),
             }
             temp_json.write_text(
@@ -117,13 +138,32 @@ class CheckpointMirror:
                 encoding="utf-8",
             )
             os.replace(temp_json, latest_json)
+            if self.publisher is not None:
+                self.stage = "subiendo checkpoint"
+                print(
+                    f"[CHECKPOINT] Subiendo {metadata['bytes']:,} bytes al bucket",
+                    file=sys.stderr, flush=True,
+                )
+                try:
+                    self.publisher(latest_db, metadata)
+                except BaseException as error:
+                    self.stage = "falló la subida"
+                    raise CheckpointPublicationError(str(error)) from error
+                self.remote_confirmed_count = metadata["indexed_count"]
+                print(
+                    f"[CHECKPOINT] Confirmado en bucket: {self.remote_confirmed_count:,} registros",
+                    file=sys.stderr, flush=True,
+                )
             self.last_snapshot = now
+            self.stage = "inactivo"
             print(
                 f"[CHECKPOINT] Snapshot persistente: {latest_db} "
                 f"({metadata['bytes']:,} bytes)",
                 file=sys.stderr,
                 flush=True,
             )
+            if self.discard_published_copy:
+                latest_db.unlink()
             return True
         finally:
             temp_db.unlink(missing_ok=True)
@@ -237,8 +277,9 @@ def report(phase: str, count: int, interval: int) -> None:
 class AuditHeartbeat:
     """Latido independiente de SQLite; distingue actividad de avance confirmado."""
 
-    def __init__(self, seconds: float):
+    def __init__(self, seconds: float, mirror: CheckpointMirror | None = None):
         self.seconds = seconds
+        self.mirror = mirror
         self.started = time.monotonic()
         self.phase_name = "preparación"
         self.unit = "unidades"
@@ -280,9 +321,15 @@ class AuditHeartbeat:
                     self.phase_name, self.active, self.confirmed, self.total, self.unit)
             suffix = f"/{total:,}" if total is not None else ""
             elapsed = int(time.monotonic() - self.started)
+            remote = (
+                f"; bucket {self.mirror.remote_confirmed_count:,} registros "
+                f"({self.mirror.stage})"
+                if self.mirror is not None and self.mirror.publisher is not None else ""
+            )
             print(
                 f"[ACTIVO] {name}: en curso {active:,}{suffix} {unit}; "
-                f"checkpoint confirmado {confirmed:,}{suffix}; {elapsed:,} s transcurridos",
+                f"lote SQLite confirmado {confirmed:,}{suffix}{remote}; "
+                f"{elapsed:,} s transcurridos",
                 file=sys.stderr, flush=True,
             )
 
@@ -432,41 +479,86 @@ class RecordReader:
 
 
 def verify_pairs(db: sqlite3.Connection, input_path: Path, batch_size: int,
-                 progress: int, heartbeat: AuditHeartbeat) -> None:
+                 progress: int, heartbeat: AuditHeartbeat, *,
+                 max_pairs: int | None = None, max_seconds: float | None = None,
+                 on_batch: Callable[[dict], None] | None = None,
+                 stop_requested: Callable[[], bool] | None = None) -> str:
+    """Verifica en orden y conserva la fase si la ejecución tiene un límite."""
     last = get_meta(db, "verified_last", [0, 0])
     cursor = db.execute("SELECT a,b FROM candidates WHERE (a,b)>(?,?) ORDER BY a,b", last)
     reader = RecordReader(input_path, db)
     count = get_meta(db, "verified_checked", 0)
+    target = count + max_pairs if max_pairs is not None else None
+    deadline = time.monotonic() + max_seconds if max_seconds is not None else None
+    stop_reason = "candidates_exhausted"
     heartbeat.phase("verificación de pares", active=count, confirmed=count, unit="pares")
     try:
-        while rows := cursor.fetchmany(batch_size):
+        while target is None or count < target:
+            batch_started = time.monotonic() if on_batch else 0.0
+            size = batch_size if target is None else min(batch_size, target - count)
+            rows = cursor.fetchmany(size)
+            if not rows:
+                break
+            before = count
+            read_seconds = compare_seconds = write_seconds = 0.0
             for row in rows:
+                if stop_requested is not None and stop_requested():
+                    stop_reason = "resource_margin"
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    stop_reason = "time_limit"
+                    break
                 a, b = row["a"], row["b"]
+                pair_started = time.monotonic() if on_batch else 0.0
                 record_a, tokens_a = reader.get(a)
                 record_b, tokens_b = reader.get(b)
+                if on_batch:
+                    read_finished = time.monotonic()
+                    read_seconds += read_finished - pair_started
                 if exact_text_key(record_a["texto"]) == exact_text_key(record_b["texto"]) and len(tokens_a) >= 20:
                     jaccard, ca, cb, matches, kind = 1.0, 1.0, 1.0, [], "exacto"
                 else:
                     jaccard, ca, cb, matches = similarity(tokens_a, tokens_b)
                     kind = relation(tokens_a, tokens_b, jaccard, ca, cb, matches)
+                if on_batch:
+                    compare_finished = time.monotonic()
+                    compare_seconds += compare_finished - read_finished
                 if kind:
                     db.execute("INSERT OR REPLACE INTO verified VALUES (?,?,?,?,?,?,?)", (
                         a, b, kind, jaccard, ca, cb,
                         json.dumps([[m.a_start, m.a_end, m.b_start, m.b_end] for m in matches]),
                     ))
+                if on_batch:
+                    write_seconds += time.monotonic() - compare_finished
                 count += 1
                 last = [a, b]
                 if count % 100 == 0:
                     heartbeat.update(active=count)
                 report("pares verificados", count, progress)
+            if count == before:
+                break
+            commit_started = time.monotonic() if on_batch else 0.0
             put_meta(db, "verified_last", last)
             put_meta(db, "verified_checked", count)
             db.commit()
             heartbeat.update(active=count, confirmed=count)
+            if on_batch:
+                now = time.monotonic()
+                on_batch({"pairs": count - before, "verified_checked": count, "verified_last": last,
+                          "seconds": now - batch_started, "read_seconds": read_seconds,
+                          "compare_seconds": compare_seconds,
+                          "write_seconds": write_seconds + now - commit_started})
+            if stop_reason in ("time_limit", "resource_margin"):
+                break
+        else:
+            stop_reason = "pair_limit"
     finally:
         reader.close()
-    put_meta(db, "phase", "verified")
-    db.commit()
+        cursor.close()
+    if max_pairs is None and max_seconds is None and stop_requested is None:
+        put_meta(db, "phase", "verified")
+        db.commit()
+    return stop_reason
 
 
 def group_components(db: sqlite3.Connection) -> list[list[int]]:
@@ -836,11 +928,21 @@ def apply_decisions(db: sqlite3.Connection, input_path: Path, out_dir: Path,
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def run_audit(db: sqlite3.Connection, input_path: Path, out_dir: Path, args) -> None:
-    heartbeat = AuditHeartbeat(args.heartbeat_seconds)
+def run_audit(db: sqlite3.Connection, input_path: Path, out_dir: Path, args,
+              mirror: CheckpointMirror | None = None, *, verification_seconds: int | None = None) -> None:
+    heartbeat = AuditHeartbeat(args.heartbeat_seconds, mirror)
     heartbeat.start()
     try:
         phase = get_meta(db, "phase")
+        if verification_seconds is not None:
+            if phase != "candidates":
+                raise ValueError("Un tramo acotado requiere un checkpoint en fase candidates")
+            reason = verify_pairs(db, input_path, args.batch_size, args.progress_every, heartbeat,
+                                  max_seconds=verification_seconds)
+            if reason == "candidates_exhausted":
+                put_meta(db, "phase", "verified")
+                db.commit()
+            return
         if phase is None:
             index_records(db, input_path, args.batch_size, args.progress_every,
                           args.max_records, heartbeat)
@@ -879,7 +981,9 @@ def run_audit(db: sqlite3.Connection, input_path: Path, out_dir: Path, args) -> 
         heartbeat.close()
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, checkpoint_publisher: SnapshotPublisher | None = None,
+         remote_confirmed_count: int = 0, verification_seconds: int | None = None,
+         discard_published_copy: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("audit", "apply"), required=True)
     parser.add_argument("--input-file", type=Path, default=DEFAULT_INPUT)
@@ -928,7 +1032,9 @@ def main(argv=None) -> int:
         mirror_dir = args.checkpoint_mirror_dir.resolve()
         if mirror_dir == state_dir:
             parser.error("El espejo de checkpoints debe ser distinto de --state-dir")
-        mirror = CheckpointMirror(mirror_dir, args.checkpoint_mirror_seconds)
+        mirror = CheckpointMirror(mirror_dir, args.checkpoint_mirror_seconds,
+                                  checkpoint_publisher, remote_confirmed_count,
+                                  discard_published_copy=discard_published_copy)
     if db_path.exists() and not args.resume and args.mode == "audit":
         parser.error("Ya existe una auditoría; use --resume u otra carpeta de estado")
     if args.mode == "audit" and not db_path.exists() and any(
@@ -960,7 +1066,7 @@ def main(argv=None) -> int:
         checkpoint_ready = True
         phase = get_meta(db, "phase")
         if args.mode == "audit":
-            run_audit(db, input_path, out_dir, args)
+            run_audit(db, input_path, out_dir, args, mirror, verification_seconds=verification_seconds)
         else:
             if phase not in ("exported", "applied"):
                 raise ValueError("La auditoría aún no terminó")
@@ -976,8 +1082,8 @@ def main(argv=None) -> int:
         if mirror is not None:
             mirror.snapshot(db, force=True)
         return 0
-    except BaseException:
-        if mirror is not None and checkpoint_ready:
+    except BaseException as error:
+        if mirror is not None and checkpoint_ready and not isinstance(error, CheckpointPublicationError):
             try:
                 mirror.snapshot(db, force=True)
             except (OSError, sqlite3.Error) as snapshot_error:

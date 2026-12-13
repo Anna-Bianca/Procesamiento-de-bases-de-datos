@@ -1,5 +1,7 @@
 # Paso 4 — Deduplicación interna y migración del procesamiento a Hugging Face
 
+Este informe conserva los antecedentes del piloto. El estado operativo fue actualizado el 13 de diciembre de 2026; los criterios y comandos vigentes están en el [README del paso 4](<Procesamiento/4 - Dedup interna/README.md>) y los ADR-0007/0008.
+
 ## Objetivo de la etapa
 
 El cuarto paso del pipeline tiene como objetivo identificar contenido duplicado o parcialmente repetido dentro del corpus biomédico consolidado, sin eliminar información de manera automática. La entrada es `sin_ruido.jsonl`, resultado del paso 3, con un tamaño de 23.835.715.266 bytes (aproximadamente 23,84 GB) y alrededor de 2,39 millones de registros.
@@ -57,11 +59,11 @@ Los datos se almacenan de forma privada en el bucket `corpus-biomedico-DAP`, sig
 Base de datos/3 - Eliminar ruido/v1.0.0/data/sin_ruido.jsonl
 ```
 
-El código continúa versionándose en Git y se monta en el Job como solo lectura. El bucket privado se monta con permisos de lectura y escritura. Los resultados del piloto se guardan en `runs/piloto-50000/`, mientras que el checkpoint activo se guarda separadamente en `checkpoints/piloto-50000/`.
+El código continúa versionándose en Git y se monta en el Job como solo lectura. El piloto usó un montaje del bucket con lectura y escritura. El recorrido oficial vigente descarga por API y mantiene la base y la entrada en disco efímero, con presupuesto de recursos. Los resultados del piloto se guardan en `runs/piloto-50000/`, mientras que el checkpoint activo se guarda separadamente en `checkpoints/piloto-50000/`.
 
-SQLite no trabaja directamente sobre el bucket. La base activa permanece en el disco temporal rápido del Job y, cada cinco minutos, se crea una copia consistente mediante `sqlite3.Connection.backup()`. Esa copia se valida y se publica atómicamente como `latest.sqlite3`, acompañada por `latest.json`, que registra la fase y los contadores confirmados. Al iniciar un nuevo Job con el mismo identificador, el adaptador puede restaurar ese snapshot en el disco temporal y continuar.
+SQLite no trabaja directamente sobre el bucket. El piloto usaba snapshots cada cinco minutos y archivos `latest.sqlite3`/`latest.json`. El recorrido oficial vigente confirma y cierra cada tramo, libera el JSONL antes de crear una copia consistente mediante `sqlite3.Connection.backup()`, y publica snapshots versionados por API. Valida tamaño, SHA-256, `quick_check` y cursor descargando el snapshot antes de actualizar el puntero `latest.json`.
 
-Esta estrategia evita copiar una base SQLite mientras está siendo modificada, reduce las operaciones pequeñas sobre el almacenamiento remoto y mantiene un único checkpoint recuperable. Además, `run.json` registra el estado general de cada ejecución.
+Se conserva el snapshot inicial protegido y el último confirmado. Los intermedios pueden rotarse después de esa validación. Logs, informes y recursos se persisten fuera de la consola efímera. El coordinador preparado reutiliza este motor y exige cierre coherente antes de enviar el tramo siguiente.
 
 La elección inicial fue `cpu-upgrade`, ya que el algoritmo utiliza CPU y no obtiene una ventaja directa de una GPU. Cada Job tiene un timeout explícito para limitar el gasto máximo. Hugging Face factura el tiempo real durante el cual el Job está iniciando o ejecutándose, por lo que un timeout amplio funciona como techo de seguridad y no como una reserva que se cobra completa.
 
@@ -121,7 +123,11 @@ La solución también introduce responsabilidades nuevas: controlar costos, pres
 
 El piloto demuestra que el paso 4 puede ejecutarse correctamente en Hugging Face y que los resultados y checkpoints persisten en el bucket privado. No implica todavía que el corpus completo esté deduplicado.
 
-El próximo avance será ejecutar la auditoría completa con un nuevo `run-id`, revisar sus métricas y descargar los CSV de auditoría. Posteriormente se realizará la revisión humana de los grupos y se ejecutará el modo `apply` únicamente con decisiones aprobadas. El resultado validado será promovido a la carpeta versionada `data/` y se registrará mediante un manifiesto y un marcador `_SUCCESS` antes de utilizarlo como entrada del paso 5 de anonimización.
+La auditoría completa continuó con `RunId=completo-v1`. El último tramo oficial terminó en `COMPLETED` el 10 de diciembre de 2026 a las 00:21 de Argentina y confirmó 19.181 pares nuevos. Al consultar el 13 de diciembre, el avance duradero era **4.421.181 de 20.290.194 pares (21,79 %)**, con 15.869.013 pendientes y restauración validada. Los picos fueron 31,53 GB de disco controlado y 24,47 GB de RAM.
+
+Se prepara una campaña automática de tramos horarios, coordinada remotamente y con pausa ante errores. La proyección oficial es de 19,26 días adicionales de verificación incluyendo preparación/publicación; no garantiza la duración del resto de fases. A tarifas consultadas, workers y coordinador suman aproximadamente USD 18,49 de cómputo. El cargo de USD 0,06 mencionado por el usuario no está desglosado; extrapolarlo produce un escenario de aproximadamente USD 49 incluyendo coordinador.
+
+La implementación y sus pruebas locales no autorizan Jobs ni programaciones. Se debe revisar el resultado con el usuario antes del primer tramo del código nuevo. Después de verificación y exportación, sigue la revisión humana de grupos, `apply`, validación del corpus y promoción con manifiesto y `_SUCCESS`. [ADR-0008](decisiones/0008-preparar-campana-automatica-sin-iniciar-workers.md).
 
 ## Referencias operativas
 

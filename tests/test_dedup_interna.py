@@ -188,7 +188,7 @@ class DedupFlowTests(unittest.TestCase):
         output = capture.getvalue()
         self.assertIn("[ACTIVO] generación de pares", output)
         self.assertIn("en curso 10/48 bloques", output)
-        self.assertIn("checkpoint confirmado 9/48", output)
+        self.assertIn("lote SQLite confirmado 9/48", output)
 
     def test_index_resume_reuses_confirmed_batch(self):
         with tempfile.TemporaryDirectory() as directory:

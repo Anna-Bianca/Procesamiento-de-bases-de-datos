@@ -133,12 +133,12 @@ Cada `manifest.json` debe registrar, como mínimo:
 
 El paso siguiente solo debe consumir una versión con `manifest.json` válido y `_SUCCESS`.
 
-## 5. Estado actual de dedup
+## 5. Estado local histórico de dedup
 
 - Entrada: `Base de datos/3 - Eliminar ruido/sin_ruido.jsonl` (23,84 GB).
 - Checkpoint: `Base de datos/4 - Dedup interna/dedup_estado.sqlite3` (806 MB).
 - Journal SQLite: aproximadamente 118 MB.
-- Último checkpoint confirmado: 623.920 registros, todavía en indexación.
+- Contador declarado originalmente por el checkpoint local: 623.920; la recuperación consistente con su journal verificó **622.920 registros reales**.
 
 El checkpoint histórico conserva ruta absoluta y `mtime`, pero el código actualizado compara una identidad portable basada en tamaño y muestra hash. Puede reanudarse en Linux desde una copia consistente de SQLite. El archivo local se conserva intacto como respaldo; nunca se debe subir una base activa junto con su journal.
 
@@ -260,11 +260,10 @@ powershell.exe -ExecutionPolicy Bypass -File $submitDedup `
   -Namespace $hfNamespace `
   -RunId "piloto-50000" `
   -MaxRecords 50000 `
-  -Timeout "6h" `
-  -Attempts 1
+  -Timeout "6h"
 ```
 
-El launcher usa lotes de 2.000 registros, `max-bucket=64`, checkpoints cada cinco minutos y `--resume`. Guarda resultados en `runs/piloto-50000/` y el único checkpoint activo en `checkpoints/piloto-50000/`.
+El piloto de 50.000 registros se ejecutó con lotes de 2.000, `max-bucket=64`, checkpoints cada cinco minutos y `--resume`. Tras el bloqueo de la auditoría completa, el launcher actualizado crea checkpoints cada 60 minutos y los publica por la API de Buckets con `HF_TOKEN` como secreto.
 ### Registro de Jobs del piloto
 
 - `anna-bianca/6ac2e9e9fbc85ba6823a3918` — envío con configuración inválida (`image --attempts`) porque la CLI 1.33.0 no admite `--attempts`; no cuenta como piloto válido y debe cancelarse.
@@ -303,11 +302,11 @@ El piloto se considera válido cuando:
 - el Job termina en `COMPLETED`;
 - `runs/piloto-50000/run.json` indica `completed`;
 - existen `grupos.csv`, `miembros.csv`, `acciones_propuestas.csv` y `auditoria_resumen.json`;
-- existen `checkpoints/piloto-50000/latest.sqlite3` y `latest.json`;
+- existe el checkpoint legado `checkpoints/piloto-50000/latest.sqlite3` con su `latest.json` (los Jobs nuevos usan `snapshots/<id>.sqlite3` y `manifests/<id>.json`);
 - `latest.json` informa `phase: exported` e `indexed_count: 50000`;
 - duración, costo, memoria, pares candidatos/verificados y grupos resultan razonables.
 
-No se enviará una segunda ejecución del piloto. La restauración está cubierta por pruebas locales automatizadas; remotamente se comprobará que `latest.sqlite3` sea legible y que `latest.json` marque la fase final. Si la auditoría completa se interrumpe, se reanudará con el mismo `RunId` y parámetros.
+No se enviará una segunda ejecución del piloto. La restauración v2 está cubierta por pruebas locales automatizadas y fue verificada remotamente al recuperar la auditoría completa. Si esta se interrumpe, se reanudará con el mismo `RunId` y parámetros.
 ## 13. Elegir hardware
 
 Comenzar con `cpu-upgrade`: 8 vCPU, 32 GB de RAM y 50 GB temporales. Considerar `cpu-xl` —16 vCPU, 124 GB y 1 TB temporal— solo si el piloto demuestra que hace falta. El script no usa GPU.
@@ -318,29 +317,46 @@ Comenzar con `cpu-upgrade`: 8 vCPU, 32 GB de RAM y 50 GB temporales. Considerar 
 
 ## 14. Auditoría completa
 
-Solo lanzarla después de validar el piloto remoto único:
+La auditoría oficial usa el recorrido con presupuesto de recursos. `-LocalInput` sin `-ResourceBounded` está deshabilitado. La preparación de la campaña y sus pruebas no autorizan un inicio remoto: primero se debe revisar el resultado con el usuario.
+
+Previsualizar sin enviar nada:
 
 ```powershell
-powershell.exe -ExecutionPolicy Bypass -File $submitDedup `
-  -Namespace $hfNamespace `
-  -RunId "completo-v1" `
-  -Timeout "7d" `
+powershell.exe -ExecutionPolicy Bypass -File ".\Procesamiento\4 - Dedup interna\hf\submit_campaign.ps1" `
+  -Namespace anna-bianca -Action start -DryRun
 ```
 
-La CLI instalada no ofrece reintentos automáticos. Como el checkpoint queda en el bucket y el launcher incluye `--resume`, un nuevo envío manual con el mismo `RunId` puede continuar desde el último snapshot confirmado. Si siete días no alcanzan, lanzar otro Job con el mismo `RunId`, entrada y parámetros, aumentando `Timeout`.
+La campaña preparada encadena workers de hasta una hora, con timeout exterior de 90 minutos, desde el último checkpoint confirmado. Un coordinador remoto con estado persistido evita depender de la computadora local y pausa ante errores. El [README del paso 4](<Procesamiento/4 - Dedup interna/README.md#campaña-automática-preparada>) documenta preflight, autorización, inicio, estado, pausa y reanudación. El [ADR-0008](decisiones/0008-preparar-campana-automatica-sin-iniciar-workers.md) registra los acuerdos.
 
 Después de revisar `grupos.csv`, la aplicación de decisiones se enviará con `-Mode apply` y la ruta remota de `grupos_revisados.csv`. Antes de considerar el resultado oficial se debe validar `deduplicado.jsonl` y promoverlo desde `runs/completo-v1/` hacia `data/`, generando `metadata/manifest.json` y `_SUCCESS`.
 ### Registro de la auditoría completa
 
 - Job ID: `anna-bianca/6ac2f323404719ba37651bba`
 - Nombre: `dedup-audit-completo-v1`
-- Estado inicial: enviado
+- Estado: cancelado el 5 de octubre de 2026 tras detenerse el progreso de indexación alrededor de 458.800 registros. El bloqueo coincidió con la escritura de un SQLite grande sobre el bucket montado.
 - Hardware: `cpu-upgrade`
 - Timeout máximo: `7d`
 - Entrada: `Base de datos/3 - Eliminar ruido/v1.0.0/data/sin_ruido.jsonl`
 - Resultados: `Base de datos/4 - Dedup interna/v1.0.0/runs/completo-v1/`
 - Checkpoint: `Base de datos/4 - Dedup interna/v1.0.0/checkpoints/completo-v1/`
 - URL: <https://huggingface.co/jobs/anna-bianca/6ac2f323404719ba37651bba>
+
+El manifiesto legado `latest.json` declaraba 481.292.288 bytes y 394.367 registros, pero el `latest.sqlite3` visible en el bucket medía aproximadamente 386,6 MB. El checkpoint local declaraba 623.920 registros, con SQLite de 806.068.224 bytes y journal de 117.621.760 bytes. El [Job de recuperación `anna-bianca/6ac4d86e404719ba3765e762`](https://huggingface.co/jobs/anna-bianca/6ac4d86e404719ba3765e762) terminó en `COMPLETED` el 6 de octubre de 2026: ambos candidatos pasaron `PRAGMA quick_check`, identidad de entrada, `max_bucket=64`, `limit=0` y recuento de la tabla `records`. Sus contadores **reales** fueron 311.051 (remoto legado) y 622.920 (local con journal); se eligió el segundo. Los 394.367 y 623.920 declarados antes no deben usarse como progreso recuperado. Los archivos originales se conservaron.
+
+El formato v2 guarda `snapshots/<id>.sqlite3`, `manifests/<id>.json` y `latest.json`. Cada manifiesto incluye tamaño y SHA-256. La subida se realiza mediante la API de Buckets desde una copia SQLite local; el Job termina con error si la transferencia excede 30 minutos. Solo se retira el checkpoint horario anterior después de confirmar el nuevo. Se archivan localmente el checkpoint recuperado y el final, no cada rotación horaria.
+
+Prueba remota de transferencia grande: `anna-bianca/6ac4606f404719ba3765b6c7` (`dedup-checkpoint-transfer-20261006`), completada el 6 de octubre de 2026 en 21 segundos de ejecución. Generó un SQLite sintético de 503.877.632 bytes, lo subió y descargó por la API, verificó `quick_check` y el SHA-256 `65921039e20bd1e9cf26e8141dc555efcd003a3ebf13b667b14029555f61a7ca`, y retiró sus archivos sintéticos del bucket.
+
+El checkpoint recuperado se publicó en `checkpoints/completo-v1/snapshots/20261006T111634Z-b7fb3ac7dd08.sqlite3`, se volvió a descargar y a validar en HF. Su copia local está en `Base de datos/4 - Dedup interna/recovery-completo-v1/seleccionado-validado.sqlite3` (806.068.224 bytes); el SHA-256 local coincide con el remoto: `b35f8e12cf0740600714b74945c9bdfda007a088c2936ede46f8118026052089`. Se retiraron del bucket únicamente las dos copias temporales de `recovery-inputs/completo-v1/` (923,7 MB); permanecen en la computadora.
+
+La auditoría reanudada `anna-bianca/6ac4d9ca404719ba3765e814`, iniciada el 6 de octubre de 2026 con `RunId=completo-v1`, `cpu-upgrade` y timeout `7d`, terminó por timeout el 13 de octubre. Una segunda reanudación, `anna-bianca/6ad19a7c5ccb47ba0f7ae8fb`, comenzó el 16 de octubre y también agotó los siete días el 23 de octubre: <https://huggingface.co/jobs/anna-bianca/6ad19a7c5ccb47ba0f7ae8fb>. La consulta del 8 de diciembre confirmó que no hay Jobs activos y que todavía falta exportar la auditoría completa.
+
+El checkpoint oficial consultado el **13 de diciembre de 2026**, zona `America/Buenos_Aires`, es `snapshots/20261210T031938Z-cecb138756e8.sqlite3`, de 6.785.359.872 bytes, SHA-256 `8860bc959c419e185ae492c437b055be7406cffd8683de7c61d31199ee6adf40`. Declara fase `candidates`, 2.393.171 registros indexados y **4.421.181 de 20.290.194 pares comprobados (21,79 %)**, con 15.869.013 pendientes y último par `[1990633, 2209459]`.
+
+El Job `anna-bianca/6b1a11e927757469b97142cf` terminó en `COMPLETED` el 10 de diciembre a las 00:21 de Argentina. Su informe confirmó publicación y restauración, 19.181 pares adicionales y picos de 31,53 GB de disco/24,47 GB de RAM. Su estado `paused` identifica el cierre del tramo, no una auditoría completa. La consulta no encontró auditorías activas. La evidencia está en `Base de datos/4 - Dedup interna/revision-20261213/` y el cierre, en el ADR-0007.
+
+El diagnóstico aislado, el recuento de candidatos y la continuación ya fueron comprobados en HF. La campaña nueva todavía requiere validación remota de su primer tramo, después de la conversación de autorización. La estimación de 19,26 días incluye preparación/publicación, sin agrupación/exportación. Workers y coordinador suman aproximadamente USD 18,49 a tarifas consultadas; extrapolar el cargo no desglosado de USD 0,06 por el último Job da aproximadamente USD 49. Almacenamiento, impuestos, exportación y repeticiones quedan aparte.
+
 ## 15. Descargar y verificar resultados
 
 ```powershell
@@ -366,6 +382,8 @@ No usar `--delete` al descargar. `D:\Archivo corpus` es un ejemplo: elegir una u
 ## 16. Política obligatoria antes de borrar versiones remotas
 
 Sí, las versiones antiguas pueden descargarse y conservarse en la computadora. Ninguna eliminación remota debe ser automática. Para cada versión o piloto se seguirá este procedimiento:
+
+Esta política aplica a datos, versiones y checkpoints inicial/final. La rotación operativa de intermedios es la excepción explícita: conservar el inicial protegido y el último confirmado, y retirar el intermedio solo después de restaurar y validar el nuevo. No exige descargar cada rotación horaria ni autoriza borrar datos o versiones automáticamente.
 
 ### 16.1. Congelar la versión
 
@@ -500,20 +518,9 @@ git push
 
 La arquitectura prevista es un único motor de procesamiento con adaptadores local y Hugging Face. No se debe mantener una copia independiente del algoritmo que pueda producir resultados distintos.
 
-## 20. Migración opcional del checkpoint local
+## 20. Recuperación del checkpoint local (realizada)
 
-La compatibilidad portable ya está implementada. Para conservar los 623.920 registros actuales:
-
-1. Confirmar que ningún proceso escriba el checkpoint.
-2. Respaldar juntos SQLite y el journal.
-3. Recuperar el journal y crear una copia consistente con `sqlite3.Connection.backup()`.
-4. Calcular el SHA-256 completo de la entrada.
-5. Usar el código actualizado, cuya identidad no depende de ruta ni `mtime`.
-6. Probar una reanudación desde otra ruta.
-7. Subir la copia consistente como `checkpoints/<run-id>/latest.sqlite3`, nunca archivos activos.
-8. Mantener el mismo `--max-bucket` y `--max-records`.
-
-No editar manualmente la tabla `meta`.
+Se respaldaron juntos el SQLite antiguo y su journal, sin modificar los originales. `hf/recover_on_hf.py` recuperó ambas copias candidatas con `sqlite3.Connection.backup()`, validó `quick_check`, identidad de la entrada, configuración y contador real, y publicó el candidato más avanzado mediante `hf/checkpoint_store.py`. La identidad portable usa tamaño y muestra hash; no depende de ruta o `mtime`. El snapshot elegido y su SHA-256 están registrados en la sección 14. No editar manualmente la tabla `meta` ni volver a subir un archivo SQLite activo con su journal.
 
 ## 21. Checklist
 
@@ -535,9 +542,14 @@ No editar manualmente la tabla `meta`.
 
 ### Dedup
 
-- [ ] Checkpoint local preservado.
+- [x] Checkpoint local original preservado; copia recuperada archivada y verificada por SHA-256.
 - [x] Piloto remoto único de 50.000 completado y validado.
-- [ ] Auditoría completa ejecutada con timeout explícito.
+- [x] Auditoría completa reanudada desde 622.920 registros; posteriores Jobs agotaron su timeout.
+- [x] Diagnóstico aislado completado con integridad, recuentos y muestra de continuación válidos.
+- [x] Tramo oficial de 30 minutos publicado y restaurado: 4.421.181 pares.
+- [ ] Campaña nueva revisada con el usuario y autorizada para crear Jobs/programación.
+- [ ] Primera hora del código nuevo confirmada antes de continuar automáticamente.
+- [ ] Verificación y exportación completas.
 - [ ] Resultado revisado y promovido a `data/`.
 
 ### Archivo y eliminación
@@ -551,5 +563,3 @@ No editar manualmente la tabla `meta`.
 - [ ] Segunda copia local realizada si el contenido es irremplazable.
 - [ ] Confirmación explícita antes de cualquier borrado remoto.
 - [ ] Ruta remota exacta listada nuevamente antes de eliminar.
-
-
