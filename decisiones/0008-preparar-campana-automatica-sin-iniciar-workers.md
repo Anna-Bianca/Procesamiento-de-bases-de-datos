@@ -48,6 +48,10 @@ El preflight nuevo se ejecutó únicamente en lectura y confirmó bucket privado
 
 La validación remota del código nuevo y el primer tramo oficial de una hora quedan pendientes de conversación y autorización. Comprobar entonces crédito disponible, permisos, estado real del checkpoint y ausencia de otra ejecución/programación activa. La API usada no proporciona aquí una comprobación del saldo: `-BillingChecked` registra la revisión previa del operador. El preflight no recalcula el hash de los 23,84 GB de entrada; cada worker sí lo comprueba completo.
 
+## Ampliación de la justificación del 2026-12-14 (America/Buenos_Aires)
+
+El usuario solicitó conservar los motivos de la separación entre coordinador y workers frente a un único worker prolongado. El [ADR-0009](0009-separar-coordinacion-y-workers-de-auditoria.md) desarrolla esa comparación, la evidencia previa, los costos aceptados y los resultados pendientes. Complementa el acuerdo original sin sustituir los límites ni los criterios de la campaña.
+
 ## Referencias
 
 - [ADR-0007](0007-acotar-disco-y-ram-en-la-reanudacion-oficial.md).

@@ -14,6 +14,7 @@ Esta carpeta conserva los ADR del proyecto: registros del contexto, el motivo y 
 | [0006](0006-reanudar-auditoria-oficial-con-entrada-en-disco-local.md) | Reanudar la auditoría oficial con el JSONL en disco local | Reemplazado | 2026-12-09 |
 | [0007](0007-acotar-disco-y-ram-en-la-reanudacion-oficial.md) | Acotar disco y RAM en la reanudación oficial | Aceptado | 2026-12-09 |
 | [0008](0008-preparar-campana-automatica-sin-iniciar-workers.md) | Preparar la campaña automática y revisar antes de iniciar workers | Aceptado | 2026-12-13 |
+| [0009](0009-separar-coordinacion-y-workers-de-auditoria.md) | Justificar la separación entre coordinador y workers por tramos | Aceptado | 2026-12-13; justificación registrada el 2026-12-14 |
 
 ## Cómo registrar una decisión
 
